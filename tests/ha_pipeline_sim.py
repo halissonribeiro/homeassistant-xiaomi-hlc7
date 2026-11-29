@@ -2,7 +2,9 @@
 
 Counts video packets that HA's TimestampValidator would keep (dts strictly
 increasing), for camera timestamps that are good or repeated within a GOP.
-Usage: python ha_pipeline_sim.py <repo> <mode: good|dup_gop|dup_pairs>
+Usage: python ha_pipeline_sim.py <repo> <mode: good|jitter|dup_gop|dup_pairs|capture.bin>
+A capture.bin from `hlc7_test.py --record` replays a real camera (its own
+timestamps and arrival spacing) instead of the synthetic stream.
 """
 import asyncio, os, sys, threading, time, types, fractions
 import av, numpy as np  # noqa
@@ -29,13 +31,27 @@ def encode():
     out += [bytes(p) for p in enc.encode(None)]
     return out
 
-FRAMES = encode()
+CAPTURE = []
+if mode.endswith(".bin"):
+    import struct
+    raw = open(os.path.expanduser(mode), "rb").read(); off = 0
+    while off < len(raw):
+        t, codec, seq, flags, ts, n = struct.unpack_from("<dIIIQI", raw, off); off += 32
+        CAPTURE.append((t, p2p.MediaPacket(codec, seq, flags, ts, raw[off:off + n]))); off += n
+    FRAMES = [1]
+else:
+    FRAMES = encode()
 
 class FakeClient:
     protocol = "fake"; remote = "x"
     def __init__(self): self.i = 0; self.t0 = time.monotonic()
     def read_packet(self, timeout):
         i = self.i; self.i += 1
+        if CAPTURE:
+            if i >= len(CAPTURE): time.sleep(30)
+            t, pkt = CAPTURE[i]
+            time.sleep(max(0, self.t0 + (t - CAPTURE[0][0]) - time.monotonic()))
+            return p2p.MediaPacket(pkt.codec, pkt.sequence, pkt.flags, pkt.timestamp_ms, pkt.payload)
         due = self.t0 + i / FPS
         if mode == "jitter":  # Wi-Fi/TCP bursts: in order, up to 400 ms late
             import random

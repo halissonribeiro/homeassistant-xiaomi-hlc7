@@ -151,6 +151,33 @@ def bench_run(miss: MissClient, seconds: float) -> dict:
     return out
 
 
+def record_raw(miss: MissClient, seconds: float, path: str) -> None:
+    """Save every media packet with its header + arrival time, and summarize
+    the camera's video timestamps (repeated / backwards / step sizes)."""
+    steps: dict[int, int] = {}
+    bad = n = 0
+    last = None
+    with open(path, "wb") as f:
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            pkt = miss.read_packet()
+            now = time.monotonic()
+            f.write(struct.pack("<dIIIQI", now, pkt.codec, pkt.sequence, pkt.flags, pkt.timestamp_ms, len(pkt.payload)))
+            f.write(pkt.payload)
+            if not pkt.is_video:
+                continue
+            n += 1
+            if last is not None:
+                step = pkt.timestamp_ms - last
+                steps[step] = steps.get(step, 0) + 1
+                bad += step <= 0
+            last = pkt.timestamp_ms
+    common = sorted(steps.items(), key=lambda kv: -kv[1])[:8]
+    print(f"[ok] {n} quadros gravados em {path}")
+    print(f"     timestamps de vídeo que não avançam: {bad} de {max(n - 1, 0)}")
+    print(f"     passos mais comuns (ms: quantidade): {common}")
+
+
 def bench(host: str, pub, priv, vendor, seconds: float) -> None:
     variants = [
         ("HD, ACK em lote", 2, 32),
@@ -219,6 +246,7 @@ def main() -> None:
     ap.add_argument("--did", help="did da câmera (se tiver mais de uma)")
     ap.add_argument("--beep", action="store_true")
     ap.add_argument("--bench", action="store_true", help="mede a qualidade do link")
+    ap.add_argument("--record", metavar="ARQUIVO", help="grava os pacotes crus (com horários) para análise")
     args = ap.parse_args()
 
     cloud = XiaomiCloud()
@@ -251,6 +279,14 @@ def main() -> None:
 
     if args.bench:
         bench(cam["localip"], pub, priv, vendor, args.seconds)
+        return
+    if args.record:
+        miss = MissClient(cam["localip"], pub, priv, vendor["public_key"], vendor["sign"])
+        try:
+            miss.start_media(quality=2, audio=True)
+            record_raw(miss, args.seconds, os.path.expanduser(args.record))
+        finally:
+            miss.close()
         return
 
     os.makedirs(OUT_DIR, exist_ok=True)
