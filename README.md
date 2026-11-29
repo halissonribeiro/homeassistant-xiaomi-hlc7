@@ -31,7 +31,8 @@ handshake), `p2p_cloud_ms` (0 quando reaproveitou a assinatura),
 Qualidade do link, enquanto a sessão está aberta: `p2p_drw_per_s` (pacotes
 recebidos por segundo), `p2p_retransmit_pct` (pacotes repetidos pela câmera),
 `p2p_reorder_pct` (pacotes perdidos e recuperados), `p2p_frames_lost`
-(quadros que a própria câmera descartou por falta de banda) e
+(quadros que a própria câmera descartou por falta de banda), `p2p_ts_fixed`
+(quadros com horário repetido ou fora de ordem, corrigidos pela chegada) e
 `p2p_rx_dropped` (descartados aqui por lentidão). Valores altos indicam Wi-Fi
 fraco: use a qualidade SD ou auto nessa câmera. Para medir fora do HA, rode
 `hlc7_test.py --bench`.

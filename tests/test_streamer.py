@@ -180,3 +180,18 @@ def test_new_viewer_on_running_session_requests_keyframe():
         s.shutdown()
     finally:
         del FakeClient.set_quality
+
+
+def test_media_clock_keeps_good_camera_time():
+    c = st.MediaClock()
+    assert [c.video(t, t / 1000) for t in (1000, 1050, 1100)] == [1000, 1050, 1100]
+    assert c.fixed == 0 and c.audio(1100) == 1100
+
+
+def test_media_clock_repairs_repeated_timestamps():
+    # P-frames carrying the keyframe's timestamp would only show keyframes.
+    c = st.MediaClock()
+    outs = [c.video(5000, 10.00), c.video(5000, 10.05), c.video(5000, 10.10), c.video(8000, 10.15)]
+    assert outs == [5000, 5050, 5100, 5150]
+    assert c.fixed == 3
+    assert c.audio(8000) == 5150  # audio follows the same shift
