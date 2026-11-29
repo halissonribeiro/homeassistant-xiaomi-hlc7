@@ -22,6 +22,8 @@ CONF_LAN_USER = "lan_rtsp_username"
 CONF_LAN_PASSWORD = "lan_rtsp_password"
 DEFAULT_LAN_PORT = 8556
 DEFAULT_LAN_USER = "frigate"
+CONF_KEEP_ALIVE = "keep_alive"
+DEFAULT_KEEP_ALIVE = False
 
 REGIONS = ["cn", "de", "i2", "ru", "sg", "us"]
 DEFAULT_REGION = "cn"

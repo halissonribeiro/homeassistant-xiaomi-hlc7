@@ -34,13 +34,18 @@ class Hlc7Camera(Hlc7Entity, Camera):
         return True if value is None else bool(value)
 
     @property
-    def extra_state_attributes(self) -> dict[str, str | None]:
+    def extra_state_attributes(self) -> dict[str, str | int | bool | None]:
         s = self.coordinator.streamer
         return {
             "p2p_protocol": s.protocol,
             "p2p_remote": s.remote,
             "p2p_last_error": s.last_error,
             "rtsp_lan_url": self.coordinator.lan_url,
+            "p2p_connect_ms": s.connect_ms,
+            "p2p_cloud_ms": s.cloud_ms,
+            "p2p_first_frame_ms": s.first_frame_ms,
+            "p2p_signature_reused": s.signature_reused,
+            "p2p_keep_alive": s.keep_alive,
         }
 
     async def stream_source(self) -> str | None:

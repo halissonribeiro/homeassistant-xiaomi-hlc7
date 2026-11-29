@@ -36,6 +36,14 @@ class XiaomiCloudError(Exception):
     """Generic cloud failure."""
 
 
+class XiaomiNetworkError(XiaomiCloudError):
+    """The cloud could not be reached (DNS, timeout, no internet)."""
+
+
+class XiaomiSessionExpired(XiaomiCloudError):
+    """The saved passToken is no longer accepted: the user must log in again."""
+
+
 class XiaomiLoginStep(XiaomiCloudError):
     """Login needs user input: a captcha image or a verification code."""
 
@@ -104,6 +112,7 @@ class XiaomiCloud:
         self._ssecurity: bytes | None = None
         self._cookies = ""
         self._auth: dict[str, str] = {}
+        self.logged_in_at = float("-inf")
         self._jar = http.cookiejar.CookieJar()
         self._opener = urllib.request.build_opener(
             urllib.request.HTTPCookieProcessor(self._jar), _NoRedirect()
@@ -131,7 +140,7 @@ class XiaomiCloud:
         except urllib.error.HTTPError as err:  # 3xx land here with _NoRedirect
             resp = err
         except (urllib.error.URLError, OSError) as err:
-            raise XiaomiCloudError(f"cannot reach {url.split('?')[0]}: {err}") from err
+            raise XiaomiNetworkError(f"cannot reach {url.split('?')[0]}: {err}") from err
         with resp:
             body = resp.read()
             headers = {k.lower(): v for k, v in resp.headers.items()}
@@ -213,11 +222,24 @@ class XiaomiCloud:
         )
         v = _parse_login(body)
         if not v.get("location") or not v.get("ssecurity"):
-            raise XiaomiCloudError("saved Xiaomi session expired, log in again")
+            raise XiaomiSessionExpired("saved Xiaomi session expired, log in again")
         self._ssecurity = base64.b64decode(v["ssecurity"])
         self.pass_token = v.get("passToken") or pass_token
         self.user_id = user_id
         self._finish_auth(v["location"])
+
+    def refresh(self, max_age: float = 60.0) -> None:
+        """Renew serviceToken/ssecurity with the saved passToken.
+
+        Skipped when another caller (another camera) renewed it less than
+        ``max_age`` seconds ago. Raises XiaomiSessionExpired when the
+        passToken itself is dead.
+        """
+        if not self.user_id or not self.pass_token:
+            raise XiaomiSessionExpired("no saved Xiaomi session, log in again")
+        if time.monotonic() - self.logged_in_at < max_age:
+            return
+        self.login_with_token(self.user_id, self.pass_token)
 
     def _get_captcha(self, captcha_url: str) -> None:
         _s, _h, body, cookies = self._http(ACCOUNT + captcha_url)
@@ -292,6 +314,7 @@ class XiaomiCloud:
             f"userId={self.user_id}; cUserId={values.get('cUserId', '')}; "
             f"serviceToken={values['serviceToken']}"
         )
+        self.logged_in_at = time.monotonic()
 
     # ------------------------------------------------------------- api
     def request(self, region: str, path: str, params: dict[str, Any] | str) -> Any:
@@ -326,7 +349,7 @@ class XiaomiCloud:
         except urllib.error.HTTPError as err:
             raise XiaomiCloudError(f"{path}: HTTP {err.code}") from err
         except (urllib.error.URLError, OSError) as err:
-            raise XiaomiCloudError(f"{path}: {err}") from err
+            raise XiaomiNetworkError(f"{path}: {err}") from err
         try:
             plain = _rc4(signed_nonce, base64.b64decode(body))
             answer = json.loads(plain)

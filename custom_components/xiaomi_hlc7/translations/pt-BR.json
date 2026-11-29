@@ -135,6 +135,7 @@
         "title": "Opções",
         "data": {
           "quality": "Qualidade do vídeo",
+          "keep_alive": "Manter a conexão com a câmera sempre aberta (abre o vídeo na hora, usa o Wi-Fi o tempo todo)",
           "lan_rtsp": "Expor RTSP na rede local (Frigate)",
           "lan_rtsp_port": "Porta RTSP",
           "lan_rtsp_username": "Usuário RTSP",

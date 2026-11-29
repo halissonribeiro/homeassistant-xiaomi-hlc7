@@ -72,6 +72,10 @@ class P2PError(Exception):
     """P2P connection failure."""
 
 
+class P2PAuthError(P2PError):
+    """The camera rejected our public key / cloud signature."""
+
+
 # ------------------------------------------------------------------ crypto
 def generate_keypair() -> tuple[bytes, bytes]:
     """Return (public, private) raw 32-byte Curve25519 keys."""
@@ -433,7 +437,7 @@ class MissClient:
             self.conn.write_command(CMD_AUTH_REQ, auth)
             _cmd, data = self.conn.read_command()
             if b'"result":"success"' not in data:
-                raise P2PError(f"camera refused auth: {data[:200]!r}")
+                raise P2PAuthError(f"camera refused auth: {data[:200]!r}")
         except Exception:
             self.conn.close()
             raise

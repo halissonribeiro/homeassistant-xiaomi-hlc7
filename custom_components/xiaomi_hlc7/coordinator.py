@@ -13,7 +13,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .const import DEFAULT_SCAN_INTERVAL_S, DOMAIN, POLLED_PROPERTIES
+from .const import CONF_PASS_TOKEN, DEFAULT_SCAN_INTERVAL_S, DOMAIN, POLLED_PROPERTIES
 from .miio import MiioClient, MiioError
 from .rtsp import RtspServer
 from .streamer import CameraStreamer
@@ -48,6 +48,7 @@ class Hlc7Coordinator(DataUpdateCoordinator[Props]):
         cloud_lock: threading.Lock,
         region: str,
         quality: int,
+        keep_alive: bool = False,
     ) -> None:
         super().__init__(
             hass,
@@ -58,12 +59,42 @@ class Hlc7Coordinator(DataUpdateCoordinator[Props]):
         )
         self.info = info
         self.client = MiioClient(info.host, info.token)
-        self.streamer = CameraStreamer(cloud, cloud_lock, region, info.did, info.host, quality)
+        self.streamer = CameraStreamer(
+            cloud,
+            cloud_lock,
+            region,
+            info.did,
+            info.host,
+            quality,
+            keep_alive=keep_alive,
+            on_auth_failed=self._auth_failed_from_thread,
+            on_pass_token=self._pass_token_from_thread,
+        )
         self.rtsp = RtspServer(self.streamer)
         self.lan_url: str | None = None  # set when the LAN RTSP option is on
 
     async def async_start(self) -> None:
         await self.rtsp.start()
+        if self.streamer.keep_alive:
+            self.streamer.start()
+
+    # Called from the streamer thread.
+    def _auth_failed_from_thread(self, reason: str) -> None:
+        self.hass.loop.call_soon_threadsafe(self._start_reauth, reason)
+
+    def _start_reauth(self, reason: str) -> None:
+        _LOGGER.warning("Xiaomi login expired (%s): starting reauthentication", reason)
+        self.config_entry.async_start_reauth(self.hass)
+
+    def _pass_token_from_thread(self, pass_token: str) -> None:
+        self.hass.loop.call_soon_threadsafe(self._save_pass_token, pass_token)
+
+    def _save_pass_token(self, pass_token: str) -> None:
+        entry = self.config_entry
+        if entry.data.get(CONF_PASS_TOKEN) != pass_token:
+            self.hass.config_entries.async_update_entry(
+                entry, data={**entry.data, CONF_PASS_TOKEN: pass_token}
+            )
 
     async def async_stop(self) -> None:
         await self.rtsp.stop()
@@ -97,3 +128,6 @@ class Hlc7Data:
     cameras: dict[str, Hlc7Coordinator] = field(default_factory=dict)
     lan_rtsp: RtspServer | None = None
     lan_host: str | None = None
+    # Options the entry was set up with: a data-only update (new passToken)
+    # must not reload the integration and drop the live streams.
+    options: dict[str, Any] = field(default_factory=dict)
