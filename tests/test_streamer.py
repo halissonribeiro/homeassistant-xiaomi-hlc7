@@ -165,3 +165,18 @@ def test_consumer_added_while_closing_gets_a_session(monkeypatch):
     gate.set()
     assert wait(lambda: len(got) > 0), "consumer was left without a session"
     s.shutdown()
+
+
+def test_new_viewer_on_running_session_requests_keyframe():
+    calls = []
+    FakeClient.set_quality = lambda self, q: calls.append(q)
+    try:
+        s = make(FakeCloud(), keep_alive=True, quality=2)
+        s.start()
+        assert wait(lambda: s._client is not None)
+        s._ready.set()
+        s.add_consumer(lambda p: None)
+        assert wait(lambda: calls == [2])
+        s.shutdown()
+    finally:
+        del FakeClient.set_quality

@@ -105,8 +105,31 @@ class CameraStreamer:
             self._next_id += 1
             self._consumers[cid] = consumer
             self._idle_since = None
+            client = self._client
         self._ensure_thread()
+        if client is not None and self._ready.is_set():
+            self._request_keyframe(client)
         return cid
+
+    def _request_keyframe(self, client: MissClient) -> None:
+        """Ask for a keyframe now, so a new viewer starts at once.
+
+        A new viewer can only start at a keyframe, and the camera sends one
+        every ~3 s. Re-sending the current quality (MISS 0x109, like the app's
+        quality switch) makes the camera emit one in ~150 ms (measured on the
+        hlc7). Off the pump thread: the command waits for the camera's ACK.
+        """
+        set_quality = getattr(client, "set_quality", None)
+        if set_quality is None:
+            return
+
+        def run() -> None:
+            try:
+                set_quality(self.quality)
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.debug("Camera %s: keyframe request failed: %s", self.host, err)
+
+        threading.Thread(target=run, daemon=True, name=f"xiaomi_hlc7-kf-{self.did}").start()
 
     def remove_consumer(self, cid: int) -> None:
         with self._lock:
