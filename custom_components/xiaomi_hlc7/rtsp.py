@@ -51,18 +51,29 @@ class _Session:
         self.v_count = self.v_octets = self.a_count = self.a_octets = 0
         self.v_last_ts = 0
         self.last_sr = 0.0
+        self.wall0: float | None = None
 
-    def _sender_reports(self) -> list[bytes]:
-        """RTCP SR per track (~1/s) so clients can place/sync timestamps."""
+    def _sender_reports(self, media_ms: int) -> list[bytes]:
+        """RTCP SR per track (~1/s) so clients can place/sync timestamps.
+
+        The NTP time is derived from the media clock (first frame's wall time
+        + media time), NOT from the moment we send. With the send time, Wi-Fi
+        jitter moved the RTP->NTP mapping by up to a few hundred ms at every
+        report; ffmpeg (HA stream) re-anchors on each SR, so timestamps went
+        backwards and HA dropped those frames as "non-monotonic dts".
+        """
         now = time.time()
         if now - self.last_sr < 1.0 or self.v_ts0 is None:
             return []
         self.last_sr = now
-        ntp = int((now + 2208988800) * (1 << 32))
+        if self.wall0 is None:
+            self.wall0 = now - media_ms / 1000
+        ntp = int((self.wall0 + media_ms / 1000 + 2208988800) * (1 << 32))
+        a_ts = self.a_base + media_ms * 8
         out = []
         for kind, ssrc, ts, cnt, octets in (
             ("video", self.v_ssrc, self.v_last_ts, self.v_count, self.v_octets),
-            ("audio", self.a_ssrc, self.a_ts, self.a_count, self.a_octets),
+            ("audio", self.a_ssrc, a_ts, self.a_count, self.a_octets),
         ):
             if kind not in self.channels:
                 continue
@@ -123,7 +134,7 @@ class _Session:
                     self.v_seq += 1
                     self.v_count += 1
                     self.v_octets += len(payload)
-            out.extend(self._sender_reports())
+            out.extend(self._sender_reports(pkt.timestamp_ms - self.v_ts0))
         elif pkt.codec == CODEC_PCMA and "audio" in self.channels and self.got_keyframe:
             ch = self.channels["audio"]
             if pkt.timestamp_ms and self.v_ts0 is not None:
