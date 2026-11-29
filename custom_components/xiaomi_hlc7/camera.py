@@ -36,7 +36,8 @@ class Hlc7Camera(Hlc7Entity, Camera):
     @property
     def extra_state_attributes(self) -> dict[str, str | int | bool | None]:
         s = self.coordinator.streamer
-        return {
+        link = {f"p2p_{k}": v for k, v in s.link_stats.items()} if s.running else {}
+        return link | {
             "p2p_protocol": s.protocol,
             "p2p_remote": s.remote,
             "p2p_last_error": s.last_error,

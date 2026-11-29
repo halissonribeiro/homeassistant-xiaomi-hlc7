@@ -15,6 +15,9 @@ What it does (nothing is changed on the camera):
 5. Reconnects with the SAME signature to check whether it can be reused
    (fewer cloud calls).
 6. With --beep: plays a 2 s beep on the camera speaker.
+7. With --bench: measures link quality (retransmissions, reordering, lost
+   frames, frame jitter, keyframe interval) for HD/SD/auto and for batched
+   vs one-per-packet ACKs, and how fast a quality switch brings a keyframe.
 """
 
 from __future__ import annotations
@@ -31,6 +34,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from xiaomi_cloud import XiaomiCloud, XiaomiCloudError, XiaomiLoginStep  # noqa: E402
+import xiaomi_p2p  # noqa: E402
 from xiaomi_p2p import (  # noqa: E402
     CODEC_H264,
     CODEC_H265,
@@ -116,6 +120,83 @@ def record(miss: MissClient, seconds: float, prefix: str | None) -> dict[str, in
     return stats
 
 
+def bench_run(miss: MissClient, seconds: float) -> dict:
+    """Video arrival stats over SECONDS of live stream."""
+    arrivals, keys, lost, last_seq, nbytes = [], [], 0, None, 0
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        pkt = miss.read_packet()
+        if not pkt.is_video:
+            continue
+        now = time.monotonic()
+        arrivals.append(now)
+        nbytes += len(pkt.payload)
+        if last_seq is not None and pkt.sequence != last_seq + 1:
+            lost += 1
+        last_seq = pkt.sequence
+        if pkt.keyframe:
+            keys.append(now)
+    gaps = sorted(b - a for a, b in zip(arrivals, arrivals[1:])) or [0]
+    out = {
+        "fps": round(len(arrivals) / seconds, 1),
+        "kbps": int(nbytes * 8 / seconds / 1000),
+        "frames_lost": lost,
+        "gap_p50_ms": int(gaps[len(gaps) // 2] * 1000),
+        "gap_p99_ms": int(gaps[int(len(gaps) * 0.99)] * 1000),
+        "gap_max_ms": int(gaps[-1] * 1000),
+        "stalls_over_500ms": sum(g > 0.5 for g in gaps),
+        "gop_s": round((keys[-1] - keys[0]) / (len(keys) - 1), 2) if len(keys) > 1 else None,
+    }
+    out.update(miss.stats)
+    return out
+
+
+def bench(host: str, pub, priv, vendor, seconds: float) -> None:
+    variants = [
+        ("HD, ACK em lote", 2, 32),
+        ("HD, 1 ACK por pacote (antigo)", 2, 1),
+        ("SD, ACK em lote", 1, 32),
+        ("auto, ACK em lote", 0, 32),
+    ]
+    for label, quality, batch in variants:
+        xiaomi_p2p.ACK_BATCH = batch
+        t0 = time.monotonic()
+        try:
+            miss = MissClient(host, pub, priv, vendor["public_key"], vendor["sign"])
+        except P2PError as err:
+            print(f"[..] {label}: falhou ao conectar: {err}")
+            time.sleep(2)
+            continue
+        try:
+            connect_ms = int((time.monotonic() - t0) * 1000)
+            miss.start_media(quality=quality, audio=True)
+            first = None
+            while first is None:
+                pkt = miss.read_packet()
+                if pkt.is_video and pkt.keyframe:
+                    first = int((time.monotonic() - t0) * 1000)
+            stats = bench_run(miss, seconds)
+            print(f"[ok] {label} ({miss.protocol}): conexão {connect_ms} ms, 1º keyframe {first} ms")
+            print(f"     {stats}")
+            if quality == 2 and batch == 32:
+                # Does a quality switch (0x109) make the camera send a keyframe now?
+                t1 = time.monotonic()
+                miss.set_quality(2)
+                waited = None
+                while time.monotonic() - t1 < 6:
+                    pkt = miss.read_packet()
+                    if pkt.is_video and pkt.keyframe:
+                        waited = int((time.monotonic() - t1) * 1000)
+                        break
+                print(f"     keyframe após troca de qualidade: {waited} ms")
+        except P2PError as err:
+            print(f"[..] {label}: {err}")
+        finally:
+            miss.close()
+        time.sleep(2)
+    xiaomi_p2p.ACK_BATCH = 32
+
+
 def beep(miss: MissClient) -> None:
     miss.start_speaker()
     time.sleep(1)
@@ -137,6 +218,7 @@ def main() -> None:
     ap.add_argument("--model", default="isa.camera.hlc7")
     ap.add_argument("--did", help="did da câmera (se tiver mais de uma)")
     ap.add_argument("--beep", action="store_true")
+    ap.add_argument("--bench", action="store_true", help="mede a qualidade do link")
     args = ap.parse_args()
 
     cloud = XiaomiCloud()
@@ -166,6 +248,10 @@ def main() -> None:
     print(f"[ok] miss_get_vendor em {int((time.monotonic()-t0)*1000)} ms; vendor={vid} (4=cs2)")
     if vid != 4:
         sys.exit(f"[erro] vendor {vid} não suportado neste teste: {json.dumps(vendor)[:300]}")
+
+    if args.bench:
+        bench(cam["localip"], pub, priv, vendor, args.seconds)
+        return
 
     os.makedirs(OUT_DIR, exist_ok=True)
     prefix = os.path.join(OUT_DIR, "hlc7_test")
