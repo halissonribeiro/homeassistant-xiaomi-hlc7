@@ -36,6 +36,41 @@ FRAME_BYTES = 320  # 40 ms of 8 kHz A-law
 FRAME_S = 0.040
 
 Consumer = Callable[[MediaPacket], None]
+MAX_FRAME_STEP_MS = 2000
+
+
+class MediaClock:
+    """Gives video frames strictly increasing timestamps.
+
+    The camera's own millisecond clock is used while it advances normally.
+    When a frame repeats or goes back (or jumps), players drop or merge it,
+    so the picture would only change at keyframes: those frames get the
+    arrival time instead. Audio keeps the same offset, so lip sync holds.
+    """
+
+    def __init__(self) -> None:
+        self.fixed = 0  # video frames whose camera timestamp was unusable
+        self._cam: int | None = None
+        self._out = 0
+        self._arrival = 0.0
+        self._offset = 0
+
+    def video(self, cam_ms: int, now: float) -> int:
+        if self._cam is None:
+            out = cam_ms
+        else:
+            step = cam_ms - self._cam
+            if 0 < step <= MAX_FRAME_STEP_MS:
+                out = self._out + step
+            else:
+                self.fixed += 1
+                out = self._out + max(1, round((now - self._arrival) * 1000))
+        self._cam, self._out, self._arrival = cam_ms, out, now
+        self._offset = out - cam_ms
+        return out
+
+    def audio(self, cam_ms: int) -> int:
+        return cam_ms + self._offset if cam_ms else cam_ms
 StrCallback = Callable[[str], None]
 
 
@@ -92,6 +127,7 @@ class CameraStreamer:
         # Link quality of the current session (camera attributes).
         self.frames_lost = 0
         self._last_vseq: int | None = None
+        self._clock = MediaClock()
         self._session_t0: float | None = None
         # Set when the passToken is dead: no new sessions until a reload
         # (the reauth flow reloads the entry with a fresh login).
@@ -306,11 +342,13 @@ class CameraStreamer:
         client = self._client
         stats = dict(client.stats) if client is not None and hasattr(client, "stats") else {}
         stats["frames_lost"] = self.frames_lost
+        stats["ts_fixed"] = self._clock.fixed
         return stats
 
     def _pump(self, client: MissClient) -> None:
         self.frames_lost = 0
         self._last_vseq = None
+        self._clock = clock = MediaClock()
         while not self._stop.is_set():
             if self._should_close():
                 return
@@ -321,9 +359,12 @@ class CameraStreamer:
                 if self._last_vseq is not None and pkt.sequence != (self._last_vseq + 1) & 0xFFFFFFFF:
                     self.frames_lost += 1
                 self._last_vseq = pkt.sequence
+                pkt.timestamp_ms = clock.video(pkt.timestamp_ms, time.monotonic())
                 # Parameter sets only come with keyframes: skip the others.
                 if not self._ready.is_set() or pkt.keyframe:
                     self._learn_params(pkt)
+            else:
+                pkt.timestamp_ms = clock.audio(pkt.timestamp_ms)
             with self._lock:
                 consumers = list(self._consumers.values())
             for consumer in consumers:
