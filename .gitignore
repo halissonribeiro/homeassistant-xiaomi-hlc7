@@ -1,2 +1,3 @@
 __pycache__/
 *.pyc
+.xiaomi_hlc7_session.json

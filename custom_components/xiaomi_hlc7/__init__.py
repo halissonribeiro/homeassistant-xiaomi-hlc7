@@ -14,11 +14,13 @@ from homeassistant.util import slugify
 
 from .const import (
     CONF_CAMERAS,
+    CONF_KEEP_ALIVE,
     CONF_LAN_PASSWORD,
     CONF_LAN_PORT,
     CONF_LAN_RTSP,
     CONF_LAN_USER,
     DEFAULT_LAN_PORT,
+    DEFAULT_KEEP_ALIVE,
     DEFAULT_LAN_USER,
     CONF_PASS_TOKEN,
     CONF_QUALITY,
@@ -30,7 +32,7 @@ from .const import (
 )
 from .coordinator import CameraInfo, Hlc7Coordinator, Hlc7Data
 from .rtsp import RtspServer
-from .xiaomi_cloud import XiaomiCloud, XiaomiCloudError
+from .xiaomi_cloud import XiaomiCloud, XiaomiCloudError, XiaomiSessionExpired
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -49,9 +51,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: Hlc7ConfigEntry) -> bool
         cloud, devices = await hass.async_add_executor_job(
             _login_and_list, entry.data[CONF_USER_ID], entry.data[CONF_PASS_TOKEN], region
         )
+    except XiaomiSessionExpired as err:
+        raise ConfigEntryAuthFailed(str(err)) from err
     except XiaomiCloudError as err:
-        if "expired" in str(err) or "log in again" in str(err):
-            raise ConfigEntryAuthFailed(str(err)) from err
         raise ConfigEntryNotReady(f"Xiaomi cloud: {err}") from err
 
     if cloud.pass_token and cloud.pass_token != entry.data[CONF_PASS_TOKEN]:
@@ -61,7 +63,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: Hlc7ConfigEntry) -> bool
 
     quality = QUALITY_OPTIONS[entry.options.get(CONF_QUALITY, DEFAULT_QUALITY)]
     by_did = {str(d.get("did")): d for d in devices}
-    data = Hlc7Data(cloud=cloud)
+    keep_alive = bool(entry.options.get(CONF_KEEP_ALIVE, DEFAULT_KEEP_ALIVE))
+    data = Hlc7Data(cloud=cloud, options=dict(entry.options))
     cloud_lock = threading.Lock()
     for did in entry.options.get(CONF_CAMERAS, entry.data[CONF_CAMERAS]):
         dev = by_did.get(did)
@@ -76,7 +79,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: Hlc7ConfigEntry) -> bool
             token=dev["token"],
             mac=dev.get("mac"),
         )
-        coordinator = Hlc7Coordinator(hass, entry, info, cloud, cloud_lock, region, quality)
+        coordinator = Hlc7Coordinator(
+            hass, entry, info, cloud, cloud_lock, region, quality, keep_alive
+        )
         data.cameras[did] = coordinator
         try:
             await coordinator.async_start()
@@ -137,7 +142,8 @@ async def _start_lan_rtsp(hass: HomeAssistant, entry: Hlc7ConfigEntry, data: Hlc
 
 
 async def _reload_on_options(hass: HomeAssistant, entry: Hlc7ConfigEntry) -> None:
-    await hass.config_entries.async_reload(entry.entry_id)
+    if dict(entry.options) != entry.runtime_data.options:
+        await hass.config_entries.async_reload(entry.entry_id)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: Hlc7ConfigEntry) -> bool:

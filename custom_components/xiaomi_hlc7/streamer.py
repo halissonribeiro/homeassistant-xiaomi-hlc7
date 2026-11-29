@@ -13,7 +13,12 @@ import threading
 import time
 from collections.abc import Callable
 
-from .xiaomi_cloud import XiaomiCloud
+from .xiaomi_cloud import (
+    XiaomiCloud,
+    XiaomiCloudError,
+    XiaomiNetworkError,
+    XiaomiSessionExpired,
+)
 from .xiaomi_p2p import (
     CODEC_H264,
     CODEC_H265,
@@ -30,6 +35,7 @@ FRAME_BYTES = 320  # 40 ms of 8 kHz A-law
 FRAME_S = 0.040
 
 Consumer = Callable[[MediaPacket], None]
+StrCallback = Callable[[str], None]
 
 
 def split_nals(annexb: bytes) -> list[bytes]:
@@ -65,6 +71,10 @@ class CameraStreamer:
         did: str,
         host: str,
         quality: int = 2,
+        *,
+        keep_alive: bool = False,
+        on_auth_failed: StrCallback | None = None,
+        on_pass_token: StrCallback | None = None,
     ) -> None:
         self._cloud = cloud
         self._cloud_lock = cloud_lock
@@ -72,6 +82,12 @@ class CameraStreamer:
         self.did = did
         self.host = host
         self.quality = quality
+        self.keep_alive = keep_alive
+        self._on_auth_failed = on_auth_failed
+        self._on_pass_token = on_pass_token
+        # (public, private, vendor answer) of the last session: reusing it
+        # skips the cloud round trip (api.io.mi.com) when the camera accepts.
+        self._signature: tuple[bytes, bytes, dict] | None = None
 
         self._lock = threading.Lock()
         self._consumers: dict[int, Consumer] = {}
@@ -89,6 +105,16 @@ class CameraStreamer:
         self.last_error: str | None = None
         self.protocol: str | None = None
         self.remote: str | None = None
+        # Timings of the last session, for the camera entity attributes.
+        self.connect_ms: int | None = None
+        self.cloud_ms: int | None = None
+        self.first_frame_ms: int | None = None
+        self.signature_reused: bool | None = None
+        self._session_t0: float | None = None
+        # Set when the passToken is dead: no new sessions until a reload
+        # (the reauth flow reloads the entry with a fresh login).
+        self.auth_failed = False
+        self._shut_down = False
 
     # ----------------------------------------------------------- consumers
     def add_consumer(self, consumer: Consumer) -> int:
@@ -130,7 +156,12 @@ class CameraStreamer:
     def running(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
 
+    def start(self) -> None:
+        """Open the session now (keep-alive mode / warm-up)."""
+        self._ensure_thread()
+
     def shutdown(self) -> None:
+        self._shut_down = True
         self._stop.set()
         client = self._client
         if client:
@@ -138,8 +169,11 @@ class CameraStreamer:
 
     # -------------------------------------------------------------- worker
     def _ensure_thread(self) -> None:
+        # _thread is cleared by the worker itself, under the same lock, right
+        # before it exits: a consumer added while the worker is closing either
+        # keeps it alive or starts a new one (never left without a session).
         with self._lock:
-            if self._thread and self._thread.is_alive():
+            if self._thread is not None or self.auth_failed or self._shut_down:
                 return
             self._stop.clear()
             self._thread = threading.Thread(
@@ -149,24 +183,76 @@ class CameraStreamer:
 
     def _should_close(self) -> bool:
         with self._lock:
-            if self._consumers or self._holds:
+            if self.keep_alive or self._consumers or self._holds:
                 return False
             if self._idle_since is None:
                 self._idle_since = time.monotonic()
             return time.monotonic() - self._idle_since > IDLE_CLOSE_S
 
-    def _connect(self) -> MissClient:
-        pub, priv = generate_keypair()
+    def _get_vendor(self, pub: bytes) -> dict:
+        """Cloud signature of our key; renews the Mi session once if refused."""
         with self._cloud_lock:
-            vendor = self._cloud.miss_vendor(self.region, self.did, pub)
+            try:
+                return self._cloud.miss_vendor(self.region, self.did, pub)
+            except (XiaomiNetworkError, XiaomiSessionExpired):
+                raise
+            except XiaomiCloudError as err:
+                _LOGGER.info("Camera %s: renewing Xiaomi session (%s)", self.host, err)
+                old_token = self._cloud.pass_token
+                self._cloud.refresh()
+                if self._on_pass_token and self._cloud.pass_token not in (None, old_token):
+                    self._on_pass_token(self._cloud.pass_token)
+                return self._cloud.miss_vendor(self.region, self.did, pub)
+
+    def _open(self, pub: bytes, priv: bytes, vendor: dict) -> MissClient:
         vid = (vendor.get("vendor") or {}).get("vendor")
         if vid != 4:
             raise RuntimeError(f"unsupported P2P vendor {vid} (only CS2 is implemented)")
         client = MissClient(self.host, pub, priv, vendor["public_key"], vendor["sign"])
-        client.start_media(quality=self.quality, audio=True)
+        try:
+            client.start_media(quality=self.quality, audio=True)
+        except Exception:
+            client.close()
+            raise
+        return client
+
+    def _connect(self) -> MissClient:
+        t0 = time.monotonic()
+        self._session_t0 = t0
+        self.first_frame_ms = None
+        if self._signature is not None:
+            try:
+                client = self._open(*self._signature)
+            except Exception as err:  # noqa: BLE001
+                # Refused, expired or camera unreachable: fall back to a fresh
+                # signature right away (costs one cloud round trip).
+                _LOGGER.debug("Camera %s: cached P2P signature not used: %s", self.host, err)
+                self._signature = None
+            else:
+                self.signature_reused = True
+                self.cloud_ms = 0
+                self.connect_ms = int((time.monotonic() - t0) * 1000)
+                return client
+        pub, priv = generate_keypair()
+        vendor = self._get_vendor(pub)
+        self.cloud_ms = int((time.monotonic() - t0) * 1000)
+        client = self._open(pub, priv, vendor)
+        self._signature = (pub, priv, vendor)
+        self.signature_reused = False
+        self.connect_ms = int((time.monotonic() - t0) * 1000)
         return client
 
     def _run(self) -> None:
+        while True:
+            self._run_sessions()
+            with self._lock:
+                idle = not (self.keep_alive or self._consumers or self._holds)
+                if self._stop.is_set() or idle:
+                    self._thread = None
+                    break
+            # A consumer arrived while the session was closing: go on.
+
+    def _run_sessions(self) -> None:
         attempt = 0
         while not self._stop.is_set():
             if self._should_close():
@@ -177,9 +263,22 @@ class CameraStreamer:
                 self.remote = self._client.remote
                 self.last_error = None
                 attempt = 0
-                _LOGGER.debug("P2P session open (%s %s)", self.protocol, self.remote)
+                _LOGGER.debug(
+                    "P2P session open (%s %s) in %s ms (cloud %s ms)",
+                    self.protocol, self.remote, self.connect_ms, self.cloud_ms,
+                )
                 self._pump(self._client)
+            except XiaomiSessionExpired as err:
+                # Retrying would only hammer the login API: ask for a new login.
+                self.last_error = str(err)
+                self.auth_failed = True
+                _LOGGER.warning("Camera %s: %s", self.host, err)
+                if self._on_auth_failed:
+                    self._on_auth_failed(str(err))
+                self._stop.set()
             except Exception as err:  # noqa: BLE001
+                if self._stop.is_set():  # shutdown() closed the client
+                    break
                 self.last_error = str(err)
                 _LOGGER.warning("Camera %s P2P session failed: %s", self.host, err)
             finally:
@@ -214,6 +313,7 @@ class CameraStreamer:
 
     def _learn_params(self, pkt: MediaPacket) -> None:
         self.video_codec = pkt.codec
+        keyframe = False
         for nal in split_nals(pkt.payload):
             if pkt.codec == CODEC_H265:
                 kind = {32: "vps", 33: "sps", 34: "pps"}.get((nal[0] >> 1) & 0x3F)
@@ -221,8 +321,11 @@ class CameraStreamer:
                 kind = {7: "sps", 8: "pps"}.get(nal[0] & 0x1F)
             if kind:
                 self.params[kind] = nal
+                keyframe = True
         needed = ("vps", "sps", "pps") if pkt.codec == CODEC_H265 else ("sps", "pps")
         if all(k in self.params for k in needed):
+            if keyframe and self.first_frame_ms is None and self._session_t0 is not None:
+                self.first_frame_ms = int((time.monotonic() - self._session_t0) * 1000)
             self._ready.set()
 
     # ------------------------------------------------------------- speaker

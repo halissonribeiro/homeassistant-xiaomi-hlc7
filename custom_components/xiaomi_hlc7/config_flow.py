@@ -26,10 +26,12 @@ from homeassistant.helpers.selector import (
 
 from .const import (
     CONF_CAMERAS,
+    CONF_KEEP_ALIVE,
     CONF_LAN_PASSWORD,
     CONF_LAN_PORT,
     CONF_LAN_RTSP,
     CONF_LAN_USER,
+    DEFAULT_KEEP_ALIVE,
     DEFAULT_LAN_PORT,
     DEFAULT_LAN_USER,
     CONF_PASS_TOKEN,
@@ -228,6 +230,9 @@ class Hlc7OptionsFlow(OptionsFlow):
                             translation_key="quality",
                         )
                     ),
+                    vol.Required(
+                        CONF_KEEP_ALIVE, default=opts.get(CONF_KEEP_ALIVE, DEFAULT_KEEP_ALIVE)
+                    ): bool,
                     vol.Required(CONF_LAN_RTSP, default=opts.get(CONF_LAN_RTSP, False)): bool,
                     vol.Required(
                         CONF_LAN_PORT, default=opts.get(CONF_LAN_PORT, DEFAULT_LAN_PORT)

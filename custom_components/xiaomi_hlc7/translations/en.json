@@ -135,6 +135,7 @@
         "title": "Options",
         "data": {
           "quality": "Video quality",
+          "keep_alive": "Keep the camera connection always open (opens the video instantly, uses Wi-Fi all the time)",
           "lan_rtsp": "Expose RTSP on the LAN (Frigate)",
           "lan_rtsp_port": "RTSP port",
           "lan_rtsp_username": "RTSP username",

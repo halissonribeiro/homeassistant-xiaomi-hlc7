@@ -14,9 +14,19 @@ embutido do próprio HA Core) e para snapshots.
 
 **Nuvem Xiaomi:** usada no login (uma vez), para listar as câmeras (IP e
 token atualizados a cada início) e para assinar cada sessão de vídeo
-(`miss_get_vendor`, ~1,5 s). Vídeo, áudio e controles trafegam só na LAN. A
-sessão P2P só abre quando alguém assiste ou o alto-falante é usado, e fecha
-30 s depois.
+(`miss_get_vendor`, ~1,5 s). A assinatura é guardada e reaproveitada na
+próxima sessão; só volta à nuvem se a câmera recusar. Vídeo, áudio e controles
+trafegam só na LAN. Por padrão a sessão P2P só abre quando alguém assiste ou o
+alto-falante é usado, e fecha 30 s depois. Com a opção **Manter a conexão com
+a câmera sempre aberta** ela fica aberta o tempo todo e o vídeo abre na hora
+(custa Wi-Fi contínuo).
+
+Se a sessão da Xiaomi expirar, a integração renova sozinha com o token salvo;
+se o token também tiver expirado, o HA pede para entrar de novo.
+
+Atributos da câmera para medir a abertura: `p2p_connect_ms` (nuvem +
+handshake), `p2p_cloud_ms` (0 quando reaproveitou a assinatura),
+`p2p_first_frame_ms` (até o primeiro quadro-chave) e `p2p_signature_reused`.
 
 O código P2P/cloud é um porte para Python da fonte `xiaomi` do
 [go2rtc](https://github.com/AlexxIT/go2rtc) (MIT, © AlexxIT).
@@ -46,7 +56,7 @@ instalar → reiniciar o HA → *Adicionar integração* → "Xiaomi Camera 2K".
 2. Se a Xiaomi pedir, digite o código enviado por e-mail/SMS ou o captcha.
 3. Escolha as câmeras.
 
-Opções: qualidade do vídeo (HD/SD/auto).
+Opções: qualidade do vídeo (HD/SD/auto) e manter a conexão sempre aberta.
 
 ## Alto-falante
 
