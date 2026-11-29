@@ -28,6 +28,14 @@ Atributos da câmera para medir a abertura: `p2p_connect_ms` (nuvem +
 handshake), `p2p_cloud_ms` (0 quando reaproveitou a assinatura),
 `p2p_first_frame_ms` (até o primeiro quadro-chave) e `p2p_signature_reused`.
 
+Qualidade do link, enquanto a sessão está aberta: `p2p_drw_per_s` (pacotes
+recebidos por segundo), `p2p_retransmit_pct` (pacotes repetidos pela câmera),
+`p2p_reorder_pct` (pacotes perdidos e recuperados), `p2p_frames_lost`
+(quadros que a própria câmera descartou por falta de banda) e
+`p2p_rx_dropped` (descartados aqui por lentidão). Valores altos indicam Wi-Fi
+fraco: use a qualidade SD ou auto nessa câmera. Para medir fora do HA, rode
+`hlc7_test.py --bench`.
+
 O código P2P/cloud é um porte para Python da fonte `xiaomi` do
 [go2rtc](https://github.com/AlexxIT/go2rtc) (MIT, © AlexxIT).
 

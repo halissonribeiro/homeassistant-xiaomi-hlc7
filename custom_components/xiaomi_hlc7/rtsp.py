@@ -12,10 +12,11 @@ import base64
 import logging
 import os
 import random
+import socket
 import struct
 import time
 
-from .streamer import CameraStreamer, split_nals
+from .streamer import CameraStreamer
 from .xiaomi_p2p import CODEC_H264, CODEC_H265, CODEC_PCMA, MediaPacket
 
 _LOGGER = logging.getLogger(__name__)
@@ -24,7 +25,9 @@ MAX_RTP_PAYLOAD = 1400
 PT_VIDEO = 96
 PT_PCMA = 8
 READY_TIMEOUT_S = 20
-QUEUE_PACKETS = 600
+# Camera packets (one video frame or one audio block each) waiting for a
+# slow client. ~3 s at 2K: past that, catching up live beats playing late.
+QUEUE_PACKETS = 150
 
 
 class _Session:
@@ -35,6 +38,7 @@ class _Session:
         self.loop = loop
         self.channels: dict[str, int] = {}  # "video"/"audio" -> interleaved channel
         self.queue: asyncio.Queue[bytes | None] = asyncio.Queue(QUEUE_PACKETS)
+        self.a_base = random.getrandbits(32)
         self.v_seq = random.randint(0, 0xFFFF)
         self.a_seq = random.randint(0, 0xFFFF)
         self.v_ssrc = random.getrandbits(32)
@@ -73,16 +77,18 @@ class _Session:
     def on_packet(self, pkt: MediaPacket) -> None:
         frames = self._packetize(pkt)
         if frames:
-            self.loop.call_soon_threadsafe(self._enqueue, frames)
+            # One write (and one loop wake-up) per camera packet, not per RTP.
+            self.loop.call_soon_threadsafe(self._enqueue, b"".join(frames))
 
-    def _enqueue(self, frames: list[bytes]) -> None:
-        for frame in frames:
-            try:
-                self.queue.put_nowait(frame)
-            except asyncio.QueueFull:
-                # Client too slow: drop until the next keyframe.
-                self.got_keyframe = False
-                return
+    def _enqueue(self, data: bytes) -> None:
+        try:
+            self.queue.put_nowait(data)
+        except asyncio.QueueFull:
+            # Client too slow: throw the backlog away and restart at the next
+            # keyframe, so it comes back to live instead of staying behind.
+            while not self.queue.empty():
+                self.queue.get_nowait()
+            self.got_keyframe = False
 
     def _rtp(self, channel: int, pt: int, seq: int, ts: int, ssrc: int, marker: bool, payload: bytes) -> bytes:
         hdr = struct.pack(
@@ -94,7 +100,7 @@ class _Session:
     def _packetize(self, pkt: MediaPacket) -> list[bytes]:
         out: list[bytes] = []
         if pkt.codec in (CODEC_H264, CODEC_H265) and "video" in self.channels:
-            nals = split_nals(pkt.payload)
+            nals = pkt.nals()
             if not nals:
                 return out
             h265 = pkt.codec == CODEC_H265
@@ -120,6 +126,12 @@ class _Session:
             out.extend(self._sender_reports())
         elif pkt.codec == CODEC_PCMA and "audio" in self.channels and self.got_keyframe:
             ch = self.channels["audio"]
+            if pkt.timestamp_ms and self.v_ts0 is not None:
+                # Follow the camera clock (shared with video) when the running
+                # count drifts: lost audio would otherwise shift lip sync.
+                want = (self.a_base + (pkt.timestamp_ms - self.v_ts0) * 8) & 0xFFFFFFFF
+                if abs(((want - self.a_ts + 0x80000000) & 0xFFFFFFFF) - 0x80000000) > 1600:
+                    self.a_ts = want
             for i in range(0, len(pkt.payload), 960):
                 chunk = pkt.payload[i : i + 960]
                 out.append(self._rtp(ch, PT_PCMA, self.a_seq, self.a_ts, self.a_ssrc, True, chunk))
@@ -236,6 +248,12 @@ class RtspServer:
 
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         loop = asyncio.get_running_loop()
+        sock = writer.get_extra_info("socket")
+        if sock is not None:
+            try:  # no Nagle delay on small audio/RTCP packets
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
         session = _Session(writer, loop)
         sender: asyncio.Task | None = None
         streamer: CameraStreamer | None = None

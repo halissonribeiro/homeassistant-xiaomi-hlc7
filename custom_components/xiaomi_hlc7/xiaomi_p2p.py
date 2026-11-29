@@ -24,7 +24,7 @@ import socket
 import struct
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from cryptography.hazmat.primitives.asymmetric.x25519 import (
     X25519PrivateKey,
@@ -51,6 +51,7 @@ CMD_VIDEO_STOP = 0x103
 CMD_AUDIO_START = 0x104
 CMD_SPEAKER_START = 0x106
 CMD_SPEAKER_STOP = 0x108
+CMD_STREAM_CTRL = 0x109  # change quality mid-stream (app: MISS_CMD_STREAM_CTRL_REQ)
 CMD_ENCODED = 0x1001
 
 CS2_PORT = 32108
@@ -84,6 +85,14 @@ def generate_keypair() -> tuple[bytes, bytes]:
         priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw),
         priv.private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption()),
     )
+
+
+def _grow_rcvbuf(sock: socket.socket) -> None:
+    """Room for a 2K keyframe burst while Python is busy elsewhere."""
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, SOCK_BUF)
+    except OSError:
+        pass
 
 
 def _rotl(v: int, c: int) -> int:
@@ -139,35 +148,51 @@ def decode(data: bytes, key: bytes) -> bytes:
 
 # -------------------------------------------------------------- channels
 class _Channel:
-    """Reassembles a CS2 DRW channel: [size BE u32][payload] records."""
+    """Reassembles a CS2 DRW channel: [size BE u32][payload] records.
 
-    def __init__(self, push_size: int, pop_size: int) -> None:
+    UDP DRWs carry a 16-bit sequence number; packets that arrive ahead of
+    the one we wait for are parked (up to ``push_size``) so a single lost
+    datagram costs one retransmission, not the whole window.
+    """
+
+    def __init__(self, push_size: int, pop_size: int, *, drop_when_full: bool = False) -> None:
         self.wait_seq = 0
         self.push_buf: dict[int, bytes] = {}
         self.push_size = push_size
-        self.wait_data = b""
+        self.buf = bytearray()
         self.wait_size = 0
+        self.drop_when_full = drop_when_full
+        self.dropped = 0  # records dropped because the consumer lagged
         self.q: queue.Queue[bytes | None] = queue.Queue(maxsize=pop_size)
 
     def push(self, b: bytes) -> None:
-        self.wait_data += b
-        while len(self.wait_data) > 4:
+        buf = self.buf
+        buf += b
+        while True:
             if self.wait_size == 0:
-                self.wait_size = struct.unpack(">I", self.wait_data[:4])[0]
-                self.wait_data = self.wait_data[4:]
-            if self.wait_size > len(self.wait_data):
-                break
-            try:
-                self.q.put_nowait(self.wait_data[: self.wait_size])
-            except queue.Full as err:
-                raise P2PError("receive buffer full (consumer too slow)") from err
-            self.wait_data = self.wait_data[self.wait_size :]
+                if len(buf) < 4:
+                    return
+                self.wait_size = int.from_bytes(buf[:4], "big")
+                del buf[:4]
+            if self.wait_size > len(buf):
+                return
+            record = bytes(buf[: self.wait_size])
+            del buf[: self.wait_size]
             self.wait_size = 0
+            try:
+                self.q.put_nowait(record)
+            except queue.Full as err:
+                if not self.drop_when_full:
+                    raise P2PError("receive buffer full (consumer too slow)") from err
+                # Media: losing one record beats tearing the session down
+                # (a reconnect freezes the picture for seconds).
+                self.dropped += 1
 
     def push_seq(self, seq: int, data: bytes) -> int:
+        """Return records released (>0), 0 parked/duplicate, -1 no room (no ACK)."""
         diff = ((seq - self.wait_seq + 0x8000) & 0xFFFF) - 0x8000
         if diff > 0:
-            if self.push_size == 0:
+            if self.push_size == 0 or diff > self.push_size:
                 return -1
             if seq not in self.push_buf:
                 if len(self.push_buf) >= self.push_size:
@@ -175,7 +200,7 @@ class _Channel:
                 self.push_buf[seq] = data
             return 0
         if diff < 0:
-            return 0
+            return 0  # retransmission of something we already have: ACK again
         i = 0
         while True:
             i += 1
@@ -200,13 +225,91 @@ class MediaPacket:
     flags: int
     timestamp_ms: int
     payload: bytes
+    _nals: list[bytes] | None = field(default=None, init=False, repr=False, compare=False)
 
     @property
     def sample_rate(self) -> int:
         return 16000 if (self.flags >> 3) & 0xF else 8000
 
+    @property
+    def is_video(self) -> bool:
+        return self.codec in (CODEC_H264, CODEC_H265)
+
+    def nals(self) -> list[bytes]:
+        """NAL units of a video packet, split once and shared by consumers."""
+        if self._nals is None:
+            self._nals = split_nals(self.payload)
+        return self._nals
+
+    @property
+    def keyframe(self) -> bool:
+        """Starts with parameter sets / an IRAP picture (decodable on its own)."""
+        if not self.is_video:
+            return False
+        for nal in self.nals()[:4]:
+            if self.codec == CODEC_H265:
+                if 16 <= (nal[0] >> 1) & 0x3F <= 23 or (nal[0] >> 1) & 0x3F == 32:
+                    return True
+            elif nal[0] & 0x1F in (5, 7):
+                return True
+        return False
+
+
+def split_nals(annexb: bytes) -> list[bytes]:
+    """Split an Annex-B buffer into NAL units (start codes removed).
+
+    Uses bytes.find (C speed): the old byte-by-byte loop cost a few ms per
+    2K keyframe and ran twice per packet, which adds up on a small HA box.
+    """
+    nals: list[bytes] = []
+    find = annexb.find
+    pos = find(b"\x00\x00\x01")
+    while pos >= 0:
+        start = pos + 3
+        nxt = find(b"\x00\x00\x01", start)
+        end = len(annexb) if nxt < 0 else nxt
+        nal = annexb[start:end]
+        if nxt >= 0:
+            # Zeros before the next start code (4-byte codes, trailing_zero).
+            nal = nal.rstrip(b"\x00")
+            if nal:
+                nals.append(nal)
+        elif nal:
+            nals.append(nal.rstrip(b"\x00") or nal)
+        pos = nxt
+    return nals
+
+
+@dataclass
+class LinkStats:
+    """Counters of one CS2 session (exposed as camera attributes)."""
+
+    drw: int = 0  # media/command DRW datagrams received
+    duplicates: int = 0  # already had it: camera retransmitted (our ACK was late/lost)
+    out_of_order: int = 0  # arrived ahead of a missing one (a datagram was lost)
+    no_room: int = 0  # outside the reorder window, left unacked
+    acks: int = 0  # ACK datagrams sent
+    started: float = field(default_factory=time.monotonic)
+
+    def as_dict(self) -> dict[str, float | int]:
+        secs = max(time.monotonic() - self.started, 1e-3)
+        lost = self.out_of_order + self.no_room
+        return {
+            "drw_per_s": round(self.drw / secs, 1),
+            "retransmit_pct": round(100 * self.duplicates / max(self.drw, 1), 2),
+            "reorder_pct": round(100 * lost / max(self.drw, 1), 2),
+        }
+
 
 # ------------------------------------------------------------------ CS2
+# ACK every received DRW, but pack the sequence numbers of one receive burst
+# into a single DRW_ACK (CS2 allows a list): on Wi-Fi the packet count costs
+# more airtime than the bytes, and the camera gets its ACKs just as soon.
+ACK_BATCH = 32
+SOCK_BUF = 4 * 1024 * 1024
+TCP_PING_S = 1.0
+
+
 class Cs2Conn:
     """CS2 P2P transport. Starts on UDP; the camera may switch it to TCP."""
 
@@ -214,16 +317,23 @@ class Cs2Conn:
         self.host = host
         self.addr = (host, CS2_PORT)
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        _grow_rcvbuf(self.sock)
         self.sock.bind(("", 0))
         self.tcp: socket.socket | None = None
         self.err: Exception | None = None
         self.trace: list[str] = []
+        self.stats = LinkStats()
         self._closed = False
         self._seq0 = 0
         self._seq3 = 0
         self._cmd_lock = threading.Lock()
+        self._send_lock = threading.Lock()
         self._ack = threading.Event()
-        self.channels = {0: _Channel(0, 10), 2: _Channel(250, 400)}
+        self.channels = {
+            0: _Channel(0, 10),
+            # ~2.5 MB of 1 KB DRWs may wait behind one lost datagram.
+            2: _Channel(2048, 2000, drop_when_full=True),
+        }
         self._handshake(timeout)
         self._thread = threading.Thread(target=self._worker, daemon=True, name="cs2")
         self._thread.start()
@@ -241,10 +351,12 @@ class Cs2Conn:
                 raise P2PError(f"CS2 handshake timeout with {self.host} ({seen})")
             if now >= next_send:
                 self.sock.sendto(req, self.addr)
-                next_send = now + 1.0
-            self.sock.settimeout(max(0.05, min(next_send, deadline) - now))
+                # Resend fast at first: on a lossy Wi-Fi link a lost hello
+                # used to cost a full second.
+                next_send = now + 0.25
+            self.sock.settimeout(max(0.02, min(next_send, deadline) - now))
             try:
-                res, addr = self.sock.recvfrom(1500)
+                res, addr = self.sock.recvfrom(2048)
             except TimeoutError:
                 continue
             if addr[0] != self.host or len(res) < 16:
@@ -265,7 +377,11 @@ class Cs2Conn:
         if res[1] == MSG_RDY_TCP:
             self.sock.close()
             self.tcp = socket.create_connection(self.addr, timeout=3)
-            self.tcp.settimeout(None)
+            self.tcp.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            _grow_rcvbuf(self.tcp)
+            # recv() wakes up now and then so the keepalive ping keeps going
+            # even while the camera sends nothing.
+            self.tcp.settimeout(TCP_PING_S)
             return
         self.sock.settimeout(1.0)
 
@@ -275,61 +391,112 @@ class Cs2Conn:
 
     def _send(self, raw: bytes) -> None:
         if self.tcp:
-            self.tcp.sendall(struct.pack(">H", len(raw)) + b"\x68" + bytes(5) + raw)
+            with self._send_lock:
+                self.tcp.sendall(struct.pack(">H", len(raw)) + b"\x68" + bytes(5) + raw)
         else:
             self.sock.sendto(raw, self.addr)
 
-    def _recv_exact(self, n: int) -> bytes:
+    def _recv_exact(self, n: int, idle_ok: bool = False) -> bytes:
+        """Read n bytes; with idle_ok a timeout before the first byte raises."""
         assert self.tcp is not None
-        buf = b""
+        buf = bytearray()
         while len(buf) < n:
-            chunk = self.tcp.recv(n - len(buf))
+            try:
+                chunk = self.tcp.recv(n - len(buf))
+            except TimeoutError:
+                if idle_ok and not buf:
+                    raise
+                if self._closed:
+                    raise P2PError("closed") from None
+                continue
             if not chunk:
                 raise P2PError("camera closed the TCP session")
             buf += chunk
-        return buf
+        return bytes(buf)
 
-    def _recv(self) -> bytes | None:
+    def _recv(self, block: bool = True) -> bytes | None:
         if self.tcp:
-            hdr = self._recv_exact(8)
+            try:
+                hdr = self._recv_exact(8, idle_ok=True)
+            except TimeoutError:
+                return None
             return self._recv_exact(struct.unpack(">H", hdr[:2])[0])
         try:
-            buf, addr = self.sock.recvfrom(1500)
-        except TimeoutError:
+            if block:
+                buf, addr = self.sock.recvfrom(2048)
+            else:
+                buf, addr = self.sock.recvfrom(2048, socket.MSG_DONTWAIT)
+        except (TimeoutError, BlockingIOError):
             return None
         return buf if addr[0] == self.host else None
 
+    def _flush_acks(self, pending: dict[int, list[int]]) -> None:
+        for ch, seqs in pending.items():
+            for i in range(0, len(seqs), ACK_BATCH):
+                part = seqs[i : i + ACK_BATCH]
+                n = len(part)
+                self._send(
+                    bytes([MAGIC, MSG_DRW_ACK])
+                    + struct.pack(">H", 4 + 2 * n)
+                    + bytes([MAGIC_DRW, ch])
+                    + struct.pack(f">H{n}H", n, *part)
+                )
+                self.stats.acks += 1
+        pending.clear()
+
+    def _handle(self, buf: bytes, pending: dict[int, list[int]]) -> None:
+        kind = buf[1]
+        if kind == MSG_DRW and len(buf) >= 8:
+            channel = self.channels.get(buf[5])
+            if channel is None:
+                return
+            self.stats.drw += 1
+            if self.tcp:
+                channel.push(buf[8:])  # TCP is reliable and ordered: no ACKs
+                return
+            seq = (buf[6] << 8) | buf[7]
+            pushed = channel.push_seq(seq, buf[8:])
+            if pushed < 0:
+                self.stats.no_room += 1
+                return
+            if pushed == 0:
+                ahead = ((seq - channel.wait_seq + 0x8000) & 0xFFFF) - 0x8000
+                if ahead > 0:
+                    self.stats.out_of_order += 1
+                else:
+                    self.stats.duplicates += 1
+            pending.setdefault(buf[5], []).append(seq)
+        elif kind == MSG_PING:
+            self._send(bytes([MAGIC, MSG_PONG, 0, 0]))
+        elif kind == MSG_DRW_ACK:
+            self._ack.set()
+        elif kind == MSG_CLOSE:
+            raise P2PError("camera closed the session")
+
     def _worker(self) -> None:
-        keepalive = 0.0
+        next_ping = 0.0
+        pending: dict[int, list[int]] = {}
         try:
             while not self._closed:
                 buf = self._recv()
+                if self.tcp and (now := time.monotonic()) >= next_ping:
+                    # The app pings every second over TCP.
+                    self._send(bytes([MAGIC, MSG_PING, 0, 0]))
+                    next_ping = now + TCP_PING_S
                 if buf is None or len(buf) < 4:
                     continue
-                kind = buf[1]
-                if kind == MSG_DRW and len(buf) >= 8:
-                    ch = buf[5]
-                    channel = self.channels.get(ch)
-                    if channel is None:
-                        continue
-                    if self.tcp:
-                        # TCP: no ACKs, but the app pings every second.
-                        if (now := time.monotonic()) > keepalive:
-                            self._send(bytes([MAGIC, MSG_PING, 0, 0]))
-                            keepalive = now + 1.0
-                        channel.push(buf[8:])
-                        continue
-                    pushed = channel.push_seq((buf[6] << 8) | buf[7], buf[8:])
-                    if pushed >= 0:
-                        self._send(
-                            bytes([MAGIC, MSG_DRW_ACK, 0, 6, MAGIC_DRW, ch, 0, 1, buf[6], buf[7]])
-                        )
-                elif kind == MSG_PING:
-                    self._send(bytes([MAGIC, MSG_PONG, 0, 0]))
-                elif kind == MSG_DRW_ACK:
-                    self._ack.set()
-                elif kind == MSG_CLOSE:
-                    raise P2PError("camera closed the session")
+                self._handle(buf, pending)
+                if self.tcp:
+                    continue
+                # Drain what the kernel already holds, then ACK it all at once.
+                for _ in range(ACK_BATCH * 2):
+                    more = self._recv(block=False)
+                    if more is None:
+                        break
+                    if len(more) >= 4:
+                        self._handle(more, pending)
+                if pending:
+                    self._flush_acks(pending)
         except Exception as err:  # noqa: BLE001
             if not self._closed:
                 self.err = err
@@ -362,10 +529,10 @@ class Cs2Conn:
             if self.tcp:
                 self._send(req)
                 return
-            for _ in range(5):
+            for wait in (0.3, 0.3, 0.5, 0.5, 1.0, 1.0, 1.0):
                 self._ack.clear()
                 self._send(req)
-                if self._ack.wait(1.0):
+                if self._ack.wait(wait):
                     return
             raise P2PError(f"camera did not ack command {cmd:#x}")
 
@@ -459,6 +626,17 @@ class MissClient:
             {"videoquality": quality, "enableaudio": int(audio)}, separators=(",", ":")
         ).encode()
         self.command(struct.pack(">I", CMD_VIDEO_START) + body)
+
+    def set_quality(self, quality: int) -> None:
+        """Switch quality without restarting the stream (0 auto, 1 sd, 2 hd)."""
+        body = json.dumps({"videoquality": quality}, separators=(",", ":")).encode()
+        self.command(struct.pack(">I", CMD_STREAM_CTRL) + body)
+
+    @property
+    def stats(self) -> dict[str, float | int]:
+        out = self.conn.stats.as_dict()
+        out["rx_dropped"] = self.conn.channels[2].dropped
+        return out
 
     def stop_media(self) -> None:
         self.command(struct.pack(">I", CMD_VIDEO_STOP))

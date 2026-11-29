@@ -25,6 +25,7 @@ from .xiaomi_p2p import (
     MediaPacket,
     MissClient,
     generate_keypair,
+    split_nals,  # noqa: F401  (re-exported for rtsp.py)
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -36,28 +37,6 @@ FRAME_S = 0.040
 
 Consumer = Callable[[MediaPacket], None]
 StrCallback = Callable[[str], None]
-
-
-def split_nals(annexb: bytes) -> list[bytes]:
-    """Split an Annex-B buffer into NAL units (start codes removed)."""
-    nals: list[bytes] = []
-    i = 0
-    n = len(annexb)
-    start = -1
-    while i + 3 <= n:
-        if annexb[i] == 0 and annexb[i + 1] == 0 and (
-            annexb[i + 2] == 1 or (i + 4 <= n and annexb[i + 2] == 0 and annexb[i + 3] == 1)
-        ):
-            sc = 3 if annexb[i + 2] == 1 else 4
-            if start >= 0:
-                nals.append(annexb[start:i])
-            start = i + sc
-            i += sc
-            continue
-        i += 1
-    if start >= 0 and start < n:
-        nals.append(annexb[start:])
-    return [nal.rstrip(b"\x00") or nal for nal in nals if nal]
 
 
 class CameraStreamer:
@@ -110,6 +89,9 @@ class CameraStreamer:
         self.cloud_ms: int | None = None
         self.first_frame_ms: int | None = None
         self.signature_reused: bool | None = None
+        # Link quality of the current session (camera attributes).
+        self.frames_lost = 0
+        self._last_vseq: int | None = None
         self._session_t0: float | None = None
         # Set when the passToken is dead: no new sessions until a reload
         # (the reauth flow reloads the entry with a fresh login).
@@ -123,8 +105,31 @@ class CameraStreamer:
             self._next_id += 1
             self._consumers[cid] = consumer
             self._idle_since = None
+            client = self._client
         self._ensure_thread()
+        if client is not None and self._ready.is_set():
+            self._request_keyframe(client)
         return cid
+
+    def _request_keyframe(self, client: MissClient) -> None:
+        """Ask for a keyframe now, so a new viewer starts at once.
+
+        A new viewer can only start at a keyframe, and the camera sends one
+        every ~3 s. Re-sending the current quality (MISS 0x109, like the app's
+        quality switch) makes the camera emit one in ~150 ms (measured on the
+        hlc7). Off the pump thread: the command waits for the camera's ACK.
+        """
+        set_quality = getattr(client, "set_quality", None)
+        if set_quality is None:
+            return
+
+        def run() -> None:
+            try:
+                set_quality(self.quality)
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.debug("Camera %s: keyframe request failed: %s", self.host, err)
+
+        threading.Thread(target=run, daemon=True, name=f"xiaomi_hlc7-kf-{self.did}").start()
 
     def remove_consumer(self, cid: int) -> None:
         with self._lock:
@@ -296,13 +301,29 @@ class CameraStreamer:
         self._ready.clear()
         _LOGGER.debug("P2P session closed")
 
+    @property
+    def link_stats(self) -> dict[str, float | int]:
+        client = self._client
+        stats = dict(client.stats) if client is not None and hasattr(client, "stats") else {}
+        stats["frames_lost"] = self.frames_lost
+        return stats
+
     def _pump(self, client: MissClient) -> None:
+        self.frames_lost = 0
+        self._last_vseq = None
         while not self._stop.is_set():
             if self._should_close():
                 return
             pkt = client.read_packet(timeout=10)
             if pkt.codec in (CODEC_H264, CODEC_H265):
-                self._learn_params(pkt)
+                # Frame sequence gaps = frames the camera itself dropped
+                # (its send buffer overflowed on a slow link).
+                if self._last_vseq is not None and pkt.sequence != (self._last_vseq + 1) & 0xFFFFFFFF:
+                    self.frames_lost += 1
+                self._last_vseq = pkt.sequence
+                # Parameter sets only come with keyframes: skip the others.
+                if not self._ready.is_set() or pkt.keyframe:
+                    self._learn_params(pkt)
             with self._lock:
                 consumers = list(self._consumers.values())
             for consumer in consumers:
@@ -314,7 +335,7 @@ class CameraStreamer:
     def _learn_params(self, pkt: MediaPacket) -> None:
         self.video_codec = pkt.codec
         keyframe = False
-        for nal in split_nals(pkt.payload):
+        for nal in pkt.nals():
             if pkt.codec == CODEC_H265:
                 kind = {32: "vps", 33: "sps", 34: "pps"}.get((nal[0] >> 1) & 0x3F)
             else:
